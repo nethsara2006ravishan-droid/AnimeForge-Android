@@ -29,25 +29,33 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          mapfile -t zip_files < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -print | sort)
+          mapfile -t zip_files < <(
+            find . -maxdepth 3 -type f -iname '*.zip' \
+              -not -path './.git/*' -print | sort
+          )
+
           if [[ ${#zip_files[@]} -eq 0 ]]; then
-            echo 'ERROR: No source ZIP found in the repository.'
+            echo "ERROR: No source ZIP found."
             exit 1
           fi
 
           valid_zips=()
+
           for archive in "${zip_files[@]}"; do
             unzip -tq "$archive" >/dev/null 2>&1 || continue
+
             entries="$(unzip -Z1 "$archive")"
-            if grep -Eq '(^|/)gradlew$' <<< "$entries" \
-              && grep -Eq '(^|/)settings\.gradle(\.kts)?$' <<< "$entries" \
-              && grep -Eq '(^|/)app/build\.gradle(\.kts)?$' <<< "$entries"; then
+
+            if grep -Eq '(^|/)gradlew$' <<< "$entries" &&
+               grep -Eq '(^|/)settings\.gradle(\.kts)?$' <<< "$entries" &&
+               grep -Eq '(^|/)app/build\.gradle(\.kts)?$' <<< "$entries"; then
               valid_zips+=("$archive")
             fi
           done
 
           preferred='./AnimeForge-Source-For-GitHub-FIXED.zip'
           source_zip=''
+
           for archive in "${valid_zips[@]}"; do
             if [[ "$archive" == "$preferred" ]]; then
               source_zip="$archive"
@@ -57,10 +65,11 @@ jobs:
 
           if [[ -z "$source_zip" ]]; then
             if [[ ${#valid_zips[@]} -ne 1 ]]; then
-              echo "ERROR: Expected exactly one valid AnimeForge source ZIP; found ${#valid_zips[@]}."
-              printf 'Valid ZIPs: %s\n' "${valid_zips[@]:-none}"
+              echo "ERROR: Expected exactly one valid source ZIP."
+              printf '%s\n' "${valid_zips[@]:-none}"
               exit 1
             fi
+
             source_zip="${valid_zips[0]}"
           fi
 
@@ -68,20 +77,26 @@ jobs:
           mkdir -p "$extract_dir"
           unzip -q "$source_zip" -d "$extract_dir"
 
-          mapfile -t wrappers < <(find "$extract_dir" -type f -name gradlew -print)
+          mapfile -t wrappers < <(
+            find "$extract_dir" -type f -name gradlew -print
+          )
+
           if [[ ${#wrappers[@]} -ne 1 ]]; then
-            echo "ERROR: Expected exactly one Gradle wrapper; found ${#wrappers[@]}."
+            echo "ERROR: Expected exactly one Gradle wrapper."
             exit 1
           fi
 
           project_dir="$(dirname "${wrappers[0]}")"
-          [[ -f "$project_dir/settings.gradle.kts" || -f "$project_dir/settings.gradle" ]] || { echo 'ERROR: Gradle settings file missing.'; exit 1; }
-          [[ -f "$project_dir/app/build.gradle.kts" || -f "$project_dir/app/build.gradle" ]] || { echo 'ERROR: app Gradle build file missing.'; exit 1; }
-          [[ -f "$project_dir/gradle/wrapper/gradle-wrapper.jar" ]] || { echo 'ERROR: Gradle wrapper JAR missing.'; exit 1; }
+
+          [[ -f "$project_dir/settings.gradle.kts" || -f "$project_dir/settings.gradle" ]]
+          [[ -f "$project_dir/app/build.gradle.kts" || -f "$project_dir/app/build.gradle" ]]
+          [[ -f "$project_dir/gradle/wrapper/gradle-wrapper.jar" ]]
 
           chmod +x "$project_dir/gradlew"
+
           echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "Using source archive: $source_zip"
+
+          echo "Source ZIP: $source_zip"
           echo "Project directory: $project_dir"
 
       - name: Set up JDK 21
@@ -93,20 +108,66 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK 36.1 packages
+      - name: Install Android SDK packages
         shell: bash
         run: |
           set -Eeuo pipefail
+
           sdkmanager --install \
-            'platforms;android-36-ext1' \
-            'build-tools;36.1.0' \
-            'platform-tools'
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Fix Android SDK Extension configuration
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("app/build.gradle.kts")
+
+          if not p.exists():
+              raise SystemExit("ERROR: app/build.gradle.kts not found")
+
+          content = p.read_text()
+
+          pattern = (
+              r'compileSdk\s*\{\s*'
+              r'version\s*=\s*release\(36\)\s*\{\s*'
+              r'minorApiLevel\s*=\s*1\s*'
+              r'\}\s*\}'
+          )
+
+          updated, count = re.subn(
+              pattern,
+              "compileSdk = 36",
+              content,
+              count=1
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  "ERROR: Expected Android 36 extension configuration "
+                  "was not found."
+              )
+
+          p.write_text(updated)
+
+          print("SUCCESS: compileSdk changed to API 36.")
+          PY
+
+          grep -n "compileSdk" app/build.gradle.kts
 
       - name: Generate required debug.keystore
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -Eeuo pipefail
+
           if [[ ! -f debug.keystore ]]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -116,9 +177,13 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname 'CN=Android Debug,O=Android,C=US'
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
-          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+
+          keytool -list \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -135,7 +200,12 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          ./gradlew --no-daemon --stacktrace clean assembleDebug
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            clean \
+            assembleDebug
 
       - name: Upload Debug APK
         if: success()
