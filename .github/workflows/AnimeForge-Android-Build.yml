@@ -3,9 +3,8 @@ name: AnimeForge Android APK Build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -22,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Find and extract AnimeForge source ZIP
         id: project
@@ -31,9 +30,8 @@ jobs:
           set -Eeuo pipefail
 
           mapfile -t zip_files < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -print | sort)
-
           if [[ ${#zip_files[@]} -eq 0 ]]; then
-            echo 'ERROR: No source ZIP found.'
+            echo 'ERROR: No source ZIP found in the repository.'
             exit 1
           fi
 
@@ -41,7 +39,6 @@ jobs:
           for archive in "${zip_files[@]}"; do
             unzip -tq "$archive" >/dev/null 2>&1 || continue
             entries="$(unzip -Z1 "$archive")"
-
             if grep -Eq '(^|/)gradlew$' <<< "$entries" \
               && grep -Eq '(^|/)settings\.gradle(\.kts)?$' <<< "$entries" \
               && grep -Eq '(^|/)app/build\.gradle(\.kts)?$' <<< "$entries"; then
@@ -49,9 +46,8 @@ jobs:
             fi
           done
 
-          preferred='./AnimeForge-Source-For-GitHub.zip'
+          preferred='./AnimeForge-Source-For-GitHub-FIXED.zip'
           source_zip=''
-
           for archive in "${valid_zips[@]}"; do
             if [[ "$archive" == "$preferred" ]]; then
               source_zip="$archive"
@@ -61,7 +57,8 @@ jobs:
 
           if [[ -z "$source_zip" ]]; then
             if [[ ${#valid_zips[@]} -ne 1 ]]; then
-              echo "ERROR: Expected one valid Android project ZIP; found ${#valid_zips[@]}."
+              echo "ERROR: Expected exactly one valid AnimeForge source ZIP; found ${#valid_zips[@]}."
+              printf 'Valid ZIPs: %s\n' "${valid_zips[@]:-none}"
               exit 1
             fi
             source_zip="${valid_zips[0]}"
@@ -72,43 +69,23 @@ jobs:
           unzip -q "$source_zip" -d "$extract_dir"
 
           mapfile -t wrappers < <(find "$extract_dir" -type f -name gradlew -print)
-
           if [[ ${#wrappers[@]} -ne 1 ]]; then
-            echo "ERROR: Expected exactly one gradlew."
+            echo "ERROR: Expected exactly one Gradle wrapper; found ${#wrappers[@]}."
             exit 1
           fi
 
           project_dir="$(dirname "${wrappers[0]}")"
-
-          [[ -f "$project_dir/settings.gradle.kts" || -f "$project_dir/settings.gradle" ]] || {
-            echo 'ERROR: Gradle settings file missing.'
-            exit 1
-          }
-
-          [[ -f "$project_dir/app/build.gradle.kts" || -f "$project_dir/app/build.gradle" ]] || {
-            echo 'ERROR: App Gradle build file missing.'
-            exit 1
-          }
-
-          [[ -f "$project_dir/gradle/wrapper/gradle-wrapper.jar" ]] || {
-            echo 'ERROR: Gradle wrapper JAR missing.'
-            exit 1
-          }
+          [[ -f "$project_dir/settings.gradle.kts" || -f "$project_dir/settings.gradle" ]] || { echo 'ERROR: Gradle settings file missing.'; exit 1; }
+          [[ -f "$project_dir/app/build.gradle.kts" || -f "$project_dir/app/build.gradle" ]] || { echo 'ERROR: app Gradle build file missing.'; exit 1; }
+          [[ -f "$project_dir/gradle/wrapper/gradle-wrapper.jar" ]] || { echo 'ERROR: Gradle wrapper JAR missing.'; exit 1; }
 
           chmod +x "$project_dir/gradlew"
-
-          gradle_hash="$(find "$project_dir" -type f \
-            \( -name '*.gradle' -o -name '*.gradle.kts' -o -name 'gradle-wrapper.properties' -o -name '*.versions.toml' \) \
-            -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
-
           echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "gradle_hash=$gradle_hash" >> "$GITHUB_OUTPUT"
-
-          echo "Source archive: $source_zip"
+          echo "Using source archive: $source_zip"
           echo "Project directory: $project_dir"
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
@@ -116,25 +93,40 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK 36.1 packages
         shell: bash
         run: |
           set -Eeuo pipefail
-
-          yes | sdkmanager --licenses >/dev/null || true
-
           sdkmanager --install \
-            'platforms;android-36.1' \
+            'platforms;android-36-ext1' \
             'build-tools;36.1.0' \
             'platform-tools'
 
-      - name: Cache Gradle files
+      - name: Generate required debug.keystore
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f debug.keystore ]]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+
+      - name: Cache Gradle dependencies
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-animeforge-gradle-${{ steps.project.outputs.gradle_hash }}
+          key: ${{ runner.os }}-animeforge-gradle-${{ hashFiles('**/*.gradle', '**/*.gradle.kts', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
           restore-keys: |
             ${{ runner.os }}-animeforge-gradle-
 
@@ -154,7 +146,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build reports if the build fails
+      - name: Upload build reports on failure
         if: failure() && steps.project.outputs.dir != ''
         uses: actions/upload-artifact@v4
         with:
