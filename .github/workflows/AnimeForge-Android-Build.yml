@@ -1,0 +1,153 @@
+name: AnimeForge Android APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: animeforge-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Locate and extract the AnimeForge source ZIP
+        id: project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Searching for AnimeForge Android project ZIP..."
+          mapfile -t zip_files < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -print | sort)
+
+          if [[ ${#zip_files[@]} -eq 0 ]]; then
+            echo "ERROR: No source ZIP found."
+            exit 1
+          fi
+
+          valid_zips=()
+          for zip_file in "${zip_files[@]}"; do
+            if ! unzip -tq "$zip_file" >/dev/null 2>&1; then
+              continue
+            fi
+
+            entries="$(unzip -Z1 "$zip_file")"
+            if grep -Eq '(^|/)gradlew$' <<< "$entries" \
+              && grep -Eq '(^|/)settings\.gradle(\.kts)?$' <<< "$entries" \
+              && grep -Eq '(^|/)app/build\.gradle(\.kts)?$' <<< "$entries"; then
+              valid_zips+=("$zip_file")
+            fi
+          done
+
+          preferred_zip="./AnimeForge-Source-For-GitHub.zip"
+          source_zip=""
+
+          for candidate in "${valid_zips[@]}"; do
+            if [[ "$candidate" == "$preferred_zip" ]]; then
+              source_zip="$candidate"
+              break
+            fi
+          done
+
+          if [[ -z "$source_zip" ]]; then
+            if [[ ${#valid_zips[@]} -ne 1 ]]; then
+              echo "ERROR: Expected one valid Android project ZIP."
+              printf 'Valid ZIPs: %s\n' "${valid_zips[@]:-none}"
+              exit 1
+            fi
+            source_zip="${valid_zips[0]}"
+          fi
+
+          extract_dir="$RUNNER_TEMP/animeforge-source"
+          mkdir -p "$extract_dir"
+          unzip -q "$source_zip" -d "$extract_dir"
+
+          mapfile -t wrapper_files < <(find "$extract_dir" -type f -name gradlew -print)
+
+          if [[ ${#wrapper_files[@]} -ne 1 ]]; then
+            echo "ERROR: Expected one Gradle wrapper."
+            exit 1
+          fi
+
+          project_dir="$(dirname "${wrapper_files[0]}")"
+
+          if [[ ! -f "$project_dir/settings.gradle.kts" && ! -f "$project_dir/settings.gradle" ]]; then
+            echo "ERROR: Gradle settings file missing."
+            exit 1
+          fi
+
+          if [[ ! -f "$project_dir/app/build.gradle.kts" && ! -f "$project_dir/app/build.gradle" ]]; then
+            echo "ERROR: App Gradle file missing."
+            exit 1
+          fi
+
+          chmod +x "$project_dir/gradlew"
+
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+
+          echo "Using ZIP: $source_zip"
+          echo "Project directory: $project_dir"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          validate-wrappers: true
+
+      - name: Build AnimeForge APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ./gradlew --no-daemon --stacktrace clean assembleDebug
+
+      - name: Upload Debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnimeForge-debug-apk
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Build Reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnimeForge-build-reports
+          path: |
+            ${{ steps.project.outputs.dir }}/app/build/reports/**
+            ${{ steps.project.outputs.dir }}/app/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
